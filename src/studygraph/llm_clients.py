@@ -6,7 +6,7 @@ same way for both, so the rest of the codebase needs no changes.
 import base64
 from pathlib import Path
 from config import settings
-
+import os
 
 class LLMClient:
     """Text-only structured generation. .complete(prompt, schema) -> pydantic instance."""
@@ -96,15 +96,44 @@ class VisionClient:
 
 
 class EmbeddingModel:
-    """Local embeddings via sentence-transformers — no API calls, unchanged."""
+    """Amazon Titan V2 embeddings through AWS Bedrock."""
 
     def __init__(self):
-        from sentence_transformers import SentenceTransformer
-        self.model_name = settings.embedding_model
-        self.model = SentenceTransformer(self.model_name)
+        import numpy as np
+        from langchain_aws import BedrockEmbeddings
+
+        self.model_name = os.getenv(
+            "BEDROCK_EMBED_MODEL",
+            "amazon.titan-embed-text-v2:0"
+        )
+
+        self.model = BedrockEmbeddings(
+            model_id=self.model_name,
+            region_name=(
+                os.getenv("BEDROCK_REGION")
+                or os.getenv("AWS_REGION", "ap-south-1")
+            ),
+            model_kwargs={
+                "dimensions": 1024,
+                "normalize": True
+            }
+        )
 
     def encode(self, texts, is_query=False):
-        if is_query and "bge" in self.model_name.lower():
-            texts = ["Represent this sentence for searching relevant passages: " + t
-                     for t in texts]
-        return self.model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+        import numpy as np
+
+        if isinstance(texts, str):
+            texts = [texts]
+
+        if not texts:
+            return np.empty((0, 1024), dtype=np.float32)
+
+        if is_query:
+            embeddings = [
+                self.model.embed_query(text)
+                for text in texts
+            ]
+        else:
+            embeddings = self.model.embed_documents(texts)
+
+        return np.asarray(embeddings, dtype=np.float32)

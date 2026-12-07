@@ -19,7 +19,7 @@ export default function LeftNav() {
 
     return (
         <nav className="leftnav">
-            <div className="brand">Study<span>Graph</span></div>
+            <div className="brand">Knowledge<span>Graph</span></div>
             <div className="nav-sub">Learn through connections</div>
 
             <div className="nav-links">

@@ -6,42 +6,138 @@ Run from the src/studygraph directory:
     uvicorn api:app --reload --port 8000
 """
 from typing import List, Optional
-
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from neo4j import GraphDatabase
-from config import settings
+# from config import settings
 from llm_clients import LLMClient
+from ladybug_store import get_connection
 
 # --------------------------------------------------------------------------
 # Subject registry (active is computed from the DB at runtime)
 # --------------------------------------------------------------------------
 SUBJECTS = [
     {"id": "data_science", "name": "Data Science",
-     "neo4j_subject_id": "subject1_data_science", "icon": "📊",
+     "subject_id": "subject1_data_science", "icon": "📊",
      "description": "Introduction to Data Science using Python"},
-    {"id": "subject2", "name": "Subject 2", "neo4j_subject_id": "subject2",
+    {"id": "subject2", "name": "Subject 2", "subject_id": "subject2",
      "icon": "📘", "description": "Coming soon"},
-    {"id": "subject3", "name": "Subject 3", "neo4j_subject_id": "subject3",
+    {"id": "subject3", "name": "Subject 3", "subject_id": "subject3",
      "icon": "📗", "description": "Coming soon"},
-    {"id": "subject4", "name": "Subject 4", "neo4j_subject_id": "subject4",
+    {"id": "subject4", "name": "Subject 4", "subject_id": "subject4",
      "icon": "📙", "description": "Coming soon"},
-    {"id": "subject5", "name": "Subject 5", "neo4j_subject_id": "subject5",
+    {"id": "subject5", "name": "Subject 5", "subject_id": "subject5",
      "icon": "📕", "description": "Coming soon"},
-    {"id": "subject6", "name": "Subject 6", "neo4j_subject_id": "subject6",
+    {"id": "subject6", "name": "Subject 6", "subject_id": "subject6",
      "icon": "📒", "description": "Coming soon"},
 ]
 BY_ID = {s["id"]: s for s in SUBJECTS}
 
-driver = GraphDatabase.driver(
-    settings.neo4j_uri, auth=(settings.neo4j_user, settings.neo4j_password))
+RELATION_TYPES = [
+    "USES",
+    "APPLIES_TO",
+    "RELATED_TO",
+    "IS_A",
+    "PART_OF",
+    "HAS_COMPONENT",
+    "PREREQUISITE_OF",
+    "HAS_SUBTOPIC",
+    "DERIVED_FROM",
+]
+
+
+def query_rows(conn, query, params=None):
+    """Execute a LadybugDB query and return rows as dictionaries."""
+    result = conn.execute(query, params or {})
+    return result.get_as_df().to_dict(orient="records")
+
+
+def get_concept(conn, cid):
+    rows = query_rows(
+        conn,
+        """
+        MATCH (c:Concept {id: $cid})
+        RETURN c.id AS id,
+               c.name AS name,
+               c.type AS type,
+               c.description AS description,
+               c.aliases AS aliases,
+               c.chapters AS chapters,
+               c.pages AS pages,
+               c.centrality AS centrality,
+               c.subject_id AS subject_id
+        """,
+        {"cid": cid},
+    )
+    return rows[0] if rows else None
+
+
+def get_neighbors(conn, cid, rel_type=None, include_description=False):
+    """Fetch incoming and outgoing relationships for a concept."""
+    neighbors = []
+
+    relation_types = [rel_type] if rel_type else RELATION_TYPES
+
+    for relation in relation_types:
+        if relation not in RELATION_TYPES:
+            continue
+
+        description_field = (
+            ", n.description AS description" if include_description else ""
+        )
+
+        outgoing = query_rows(
+            conn,
+            f"""
+            MATCH (c:Concept {{id: $cid}})-[r:{relation}]->(n:Concept)
+            RETURN '{relation}' AS rel_type,
+                   'out' AS direction,
+                   n.id AS id,
+                   n.name AS name,
+                   n.type AS type
+                   {description_field},
+                   coalesce(r.needs_review, false) AS inferred,
+                   r.explanation AS explanation
+            """,
+            {"cid": cid},
+        )
+
+        incoming = query_rows(
+            conn,
+            f"""
+            MATCH (n:Concept)-[r:{relation}]->(c:Concept {{id: $cid}})
+            RETURN '{relation}' AS rel_type,
+                   'in' AS direction,
+                   n.id AS id,
+                   n.name AS name,
+                   n.type AS type
+                   {description_field},
+                   coalesce(r.needs_review, false) AS inferred,
+                   r.explanation AS explanation
+            """,
+            {"cid": cid},
+        )
+
+        neighbors.extend(outgoing)
+        neighbors.extend(incoming)
+
+    return neighbors
+
+# driver = GraphDatabase.driver(
+#     settings.neo4j_uri, auth=(settings.neo4j_user, settings.neo4j_password))
 
 app = FastAPI(title="StudyGraph API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -55,70 +151,140 @@ def get_llm() -> LLMClient:
         _llm = LLMClient()
     return _llm
 
-
 # --------------------------------------------------------------------------
 # Read endpoints
 # --------------------------------------------------------------------------
 def node_count(nsid: str) -> int:
-    with driver.session() as s:
-        return s.run("MATCH (c:Concept {subject_id:$sid}) RETURN count(c) AS n",
-                     sid=nsid).single()["n"]
+    with get_connection() as conn:
+        rows = query_rows(
+            conn,
+            """
+            MATCH (c:Concept {subject_id: $sid})
+            RETURN count(c) AS n
+            """,
+            {"sid": nsid},
+        )
+    return int(rows[0]["n"]) if rows else 0
 
 
 @app.get("/subjects")
 def subjects():
     out = []
-    for s in SUBJECTS:
-        n = node_count(s["neo4j_subject_id"])
+
+    for subject in SUBJECTS:
+        n = node_count(subject["subject_id"])
+
         out.append({
-            **{k: s[k] for k in ("id", "name", "icon", "description")},
+            **{
+                k: subject[k]
+                for k in ("id", "name", "icon", "description")
+            },
             "active": n > 0,
             "concept_count": n,
         })
+
     return out
 
 
 @app.get("/subjects/{sid}/graph")
-def graph(sid: str,
-          include_inferred: bool = False,
-          chapter: Optional[str] = None,
-          rel_type: Optional[str] = None,
-          min_confidence: float = 0.0):
+def graph(
+    sid: str,
+    include_inferred: bool = False,
+    chapter: Optional[str] = None,
+    rel_type: Optional[str] = None,
+    min_confidence: float = 0.0,
+):
     sub = BY_ID.get(sid)
+
     if not sub:
         raise HTTPException(404, "unknown subject")
-    nsid = sub["neo4j_subject_id"]
 
-    with driver.session() as s:
-        nrows = s.run("MATCH (c:Concept {subject_id:$sid}) RETURN c", sid=nsid).data()
-        erows = s.run("""
-            MATCH (a:Concept {subject_id:$sid})-[r]->(b:Concept {subject_id:$sid})
-            WHERE ($inc OR coalesce(r.needs_review, false) = false)
-              AND ($rt IS NULL OR type(r) = $rt)
-              AND coalesce(r.confidence, 1.0) >= $mc
-            RETURN a.id AS source, b.id AS target, type(r) AS rel_type,
-                   r.confidence AS confidence, r.origin AS origin,
-                   coalesce(r.needs_review, false) AS needs_review,
-                   r.explanation AS explanation
-        """, sid=nsid, inc=include_inferred, rt=rel_type, mc=min_confidence).data()
+    nsid = sub["subject_id"]
+
+    if rel_type and rel_type not in RELATION_TYPES:
+        raise HTTPException(400, "unknown relationship type")
+
+    with get_connection() as conn:
+        nrows = query_rows(
+            conn,
+            """
+            MATCH (c:Concept {subject_id: $sid})
+            RETURN c.id AS id,
+                   c.name AS name,
+                   c.type AS type,
+                   c.description AS description,
+                   c.centrality AS centrality,
+                   c.chapters AS chapters,
+                   c.pages AS pages
+            """,
+            {"sid": nsid},
+        )
+
+        erows = []
+
+        for relation in RELATION_TYPES:
+            if rel_type and relation != rel_type:
+                continue
+
+            rows = query_rows(
+                conn,
+                f"""
+                MATCH (a:Concept {{subject_id: $sid}})-[r:{relation}]->(b:Concept {{subject_id: $sid}})
+                RETURN a.id AS source,
+                       b.id AS target,
+                       '{relation}' AS rel_type,
+                       r.confidence AS confidence,
+                       r.origin AS origin,
+                       coalesce(r.needs_review, false) AS needs_review,
+                       r.explanation AS explanation
+                """,
+                {"sid": nsid},
+            )
+
+            erows.extend(rows)
 
     nodes = []
-    for row in nrows:
-        c = row["c"]
-        chapters = c.get("chapters", []) or []
+
+    for c in nrows:
+        chapters = c.get("chapters") or []
+
         if chapter and chapter not in chapters:
             continue
+
         nodes.append({
-            "id": c["id"], "name": c["name"], "type": c.get("type"),
-            "description": c.get("description"), "centrality": c.get("centrality"),
-            "chapters": chapters, "primary_chapter": chapters[0] if chapters else "",
-            "pages": c.get("pages", []),
+            "id": c["id"],
+            "name": c["name"],
+            "type": c.get("type"),
+            "description": c.get("description"),
+            "centrality": c.get("centrality"),
+            "chapters": chapters,
+            "primary_chapter": chapters[0] if chapters else "",
+            "pages": c.get("pages") or [],
         })
 
     keep = {n["id"] for n in nodes}
-    edges = [e for e in erows if e["source"] in keep and e["target"] in keep]
+
+    edges = []
+
+    for edge in erows:
+        if edge["source"] not in keep or edge["target"] not in keep:
+            continue
+
+        if not include_inferred and edge["needs_review"]:
+            continue
+
+        confidence = edge["confidence"]
+        confidence = 1.0 if confidence is None else confidence
+
+        if confidence < min_confidence:
+            continue
+
+        edges.append(edge)
+
     return {
-        "subject": {k: sub[k] for k in ("id", "name", "icon")},
+        "subject": {
+            k: sub[k] for k in ("id", "name", "icon")
+        },
         "nodes": nodes,
         "edges": edges,
     }
@@ -126,25 +292,23 @@ def graph(sid: str,
 
 @app.get("/concepts/{cid}")
 def concept(cid: str):
-    with driver.session() as s:
-        row = s.run("MATCH (c:Concept {id:$cid}) RETURN c", cid=cid).single()
-        if not row:
+    with get_connection() as conn:
+        c = get_concept(conn, cid)
+
+        if not c:
             raise HTTPException(404, "unknown concept")
-        c = row["c"]
-        neigh = s.run("""
-            MATCH (c:Concept {id:$cid})-[r]-(n:Concept)
-            RETURN type(r) AS rel_type,
-                   CASE WHEN startNode(r).id = $cid THEN 'out' ELSE 'in' END AS direction,
-                   n.id AS id, n.name AS name, n.type AS type,
-                   coalesce(r.needs_review, false) AS inferred,
-                   r.explanation AS explanation
-        """, cid=cid).data()
+
+        neighbors = get_neighbors(conn, cid)
 
     return {
-        "id": c["id"], "name": c["name"], "type": c.get("type"),
-        "description": c.get("description"), "aliases": c.get("aliases", []),
-        "chapters": c.get("chapters", []), "pages": c.get("pages", []),
-        "neighbors": neigh,
+        "id": c["id"],
+        "name": c["name"],
+        "type": c.get("type"),
+        "description": c.get("description"),
+        "aliases": c.get("aliases") or [],
+        "chapters": c.get("chapters") or [],
+        "pages": c.get("pages") or [],
+        "neighbors": neighbors,
     }
 
 
@@ -226,29 +390,45 @@ RELATED = {
                      "building up to the main concept."),
 }
 
-
 def fetch_context(req: "StudyGuideRequest"):
-    with driver.session() as s:
-        row = s.run("MATCH (c:Concept {id:$cid}) RETURN c", cid=req.concept_id).single()
-        if not row:
+    with get_connection() as conn:
+        c = get_concept(conn, req.concept_id)
+
+        if not c:
             raise HTTPException(404, "unknown concept")
-        c = row["c"]
-        neigh, two_hop = [], []
+
+        neigh = []
+        two_hop = []
+
         if req.scope != "this":
             rt = req.rel_type_filter if req.scope == "rel_type" else None
-            neigh = s.run("""
-                MATCH (c:Concept {id:$cid})-[r]-(n:Concept)
-                WHERE ($rt IS NULL OR type(r) = $rt)
-                RETURN type(r) AS rel_type,
-                       CASE WHEN startNode(r).id = $cid THEN 'out' ELSE 'in' END AS direction,
-                       n.name AS name, n.type AS type, n.description AS description
-            """, cid=req.concept_id, rt=rt).data()
-        if req.scope == "cluster2":
-            two_hop = [r["name"] for r in s.run(
-                "MATCH (c:Concept {id:$cid})-[*2]-(m:Concept) "
-                "RETURN DISTINCT m.name AS name LIMIT 30", cid=req.concept_id).data()]
-    return c, neigh, two_hop
 
+            if rt and rt not in RELATION_TYPES:
+                raise HTTPException(400, "unknown relationship type")
+
+            neigh = get_neighbors(
+                conn,
+                req.concept_id,
+                rel_type=rt,
+                include_description=True,
+            )
+
+        if req.scope == "cluster2":
+            direct_ids = {n["id"] for n in neigh}
+            direct_ids.add(req.concept_id)
+
+            second_level = set()
+
+            for neighbor in neigh:
+                next_neighbors = get_neighbors(conn, neighbor["id"])
+
+                for item in next_neighbors:
+                    if item["id"] not in direct_ids:
+                        second_level.add(item["name"])
+
+            two_hop = sorted(second_level)[:30]
+
+    return c, neigh, two_hop
 
 def build_prompt(c, neigh, two_hop, req: "StudyGuideRequest") -> str:
     inc = "; ".join(INCLUDE[k] for k in req.main_include if k in INCLUDE) or INCLUDE["explanation"]
@@ -347,11 +527,13 @@ class RouteGuideRequest(BaseModel):
 @app.post("/study-guide/route")
 def study_guide_route(req: RouteGuideRequest):
     concepts = []
-    with driver.session() as s:
+
+    with get_connection() as conn:
         for cid in req.concept_ids:
-            row = s.run("MATCH (c:Concept {id:$cid}) RETURN c", cid=cid).single()
-            if row:
-                concepts.append(row["c"])
+            c = get_concept(conn, cid)
+
+            if c:
+                concepts.append(c)
     if not concepts:
         raise HTTPException(404, "no concepts found for route")
 

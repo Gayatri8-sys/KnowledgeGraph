@@ -27,3 +27,23 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+
+# Embedding and vector database backups
+outputs/chroma/
+outputs/chroma_bge_backup/
+backup_before_titan/
+
+# Local backups
+src/studygraph/llm_clients_backup.py
+
+
+# Local databases and migration files
+*.lbdb
+neo4j-migration-tmp/
+neo4j-plugins/
+
+# Local databases and migration files
+*.lbdb
+neo4j-migration-tmp/
+neo4j-plugins/
